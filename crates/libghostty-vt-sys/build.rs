@@ -47,10 +47,10 @@ fn main() {
         Err(_) => fetch_ghostty(&out_dir),
     };
 
-    // Patch uucode v0.2.0 in zig's global cache to work around a
-    // `b.path("")`-based `setCwd` bug that breaks the build on ARM64
-    // Windows (and possibly any non-native-x86_64 host). See the
-    // `patch_uucode_cache` function below for the full explanation.
+    // Patch uucode v0.2.0 in zig's global cache to bypass
+    // `uucode_build_tables` entirely on hosts where zig can't spawn it
+    // with the correct CWD (notably ARM64 Windows, both native and
+    // x86_64-under-emulation). See `patch_uucode_cache` below.
     patch_uucode_cache();
 
     // Build libghostty-vt via zig.
@@ -147,59 +147,86 @@ fn run(mut command: Command, context: &str) {
     assert!(status.success(), "{context} failed with status {status}");
 }
 
-/// Patch uucode v0.2.0 in zig's global cache to fix a `setCwd` bug that
-/// breaks the build on ARM64 Windows (and likely any non-native-x86_64
-/// host targeting Windows).
+/// Pre-generated `tables.zig` content for uucode v0.2.0 under ghostty's
+/// pinned uucode config. Captured from a successful Mac build and
+/// committed to this crate under `resources/`. Used by
+/// `patch_uucode_cache` to bypass the `uucode_build_tables` run step
+/// entirely — see that function's docs for why.
 ///
-/// # The bug
+/// Regenerate this file when bumping `GHOSTTY_COMMIT` (since ghostty
+/// controls the uucode config that determines the tables) by:
 ///
-/// `uucode/build.zig:464` has:
+/// 1. Reverting `patch_uucode_cache` to a no-op temporarily
+/// 2. `rm -rf ~/.cache/zig/p/uucode-0.2.0-*`
+/// 3. `cargo build -p <something that depends on libghostty-vt-sys>`
+///    on a platform where the uucode build works (any x86_64 Mac /
+///    Linux / native x86_64 Windows)
+/// 4. `find target -name tables.zig -path '*libghostty-vt-sys*'`
+/// 5. Copy the first hit over `resources/uucode-v0.2.0-tables.zig`
+/// 6. Re-enable `patch_uucode_cache`
+const UUCODE_TABLES_ZIG: &[u8] =
+    include_bytes!("resources/uucode-v0.2.0-tables.zig");
+
+/// Patch uucode v0.2.0 in zig's global cache to bypass the
+/// `uucode_build_tables` build step that breaks on ARM64 Windows.
 ///
-/// ```zig
-/// const run_build_tables_exe = b.addRunArtifact(build_tables_exe);
-/// run_build_tables_exe.setCwd(b.path(""));
-/// ```
+/// # The bug we're working around
 ///
-/// `b.path("")` is meant to be "the uucode package's build root" — the
-/// directory that contains `ucd/UnicodeData.txt` which the spawned
-/// `uucode_build_tables` process reads via `std.fs.cwd().openFile`.
+/// `uucode/src/build/Ucd.zig` reads ~15 UCD data files via
+/// `std.fs.cwd().openFile("ucd/...", .{})`. That relies on the spawned
+/// `uucode_build_tables` process having its CWD set to the uucode
+/// package root — which uucode's `build.zig` tries to arrange via
+/// `run_build_tables_exe.setCwd(b.path(""))`.
 ///
-/// On native x86_64 Windows (GitHub CI runners), this works: zig
-/// resolves `b.path("")` to an absolute path and the child process sees
-/// the uucode package dir as its CWD. On ARM64 Windows — both with
-/// native aarch64 zig and x86_64 zig under WoW emulation — the empty
-/// LazyPath resolves to an empty string, which zig's Run step treats as
-/// "don't change cwd", and the child inherits the parent zig process's
-/// CWD (which is the ghostty build root, not the uucode package root).
-/// `ucd/UnicodeData.txt` isn't in ghostty's build root, so
-/// `parseUnicodeData` panics with `error.FileNotFound` and the build
-/// fails before ghostty's `build_tables.zig` ever runs.
+/// On native x86_64 Windows (GitHub CI runners), this works. On ARM64
+/// Windows — both with native aarch64 zig and x86_64 zig under WoW
+/// emulation — the Run step's cwd ends up pointing somewhere that
+/// doesn't contain `ucd/UnicodeData.txt`, and `parseUnicodeData`
+/// panics with `error.FileNotFound`. Two earlier workarounds both
+/// failed:
 ///
-/// # The fix
+/// - **Rewriting `setCwd` to `.{ .cwd_relative = b.build_root.path.? }`**:
+///   the patch wrote correctly but the resulting cwd still wasn't the
+///   uucode package dir, so parseUnicodeData still panicked.
+/// - **Rewriting the file opens to use `@embedFile`**: zig's module
+///   sandboxing rejected `@embedFile("../../ucd/UnicodeData.txt")`
+///   with "embed of file outside package path" because the build
+///   tables module's root is `src/build/tables.zig` and zig doesn't
+///   let that module reach into `ucd/`.
 ///
-/// Rewrite that one line to use `.{ .cwd_relative = b.build_root.path.? }`,
-/// which is an explicit absolute-path CWD based on zig's build_root
-/// directory. `build_root.path` is always an absolute filesystem path
-/// when it's non-null, and for a dependency build it points at the
-/// dependency's cached package dir — which is exactly where
-/// `ucd/UnicodeData.txt` lives.
+/// # This fix: bypass the run step entirely
 ///
-/// # Why patch the cache instead of forking uucode
+/// `uucode_build_tables` exists to generate `tables.zig` (a zig source
+/// file containing the UCD data baked into lookup tables). The output
+/// is a pure function of the uucode config, which ghostty controls via
+/// its pinned uucode options. Since we pin ghostty at a fixed commit
+/// (`GHOSTTY_COMMIT`), the config is fixed, so the generated
+/// `tables.zig` is also fixed.
 ///
-/// Because ghostty pins uucode v0.2.0 by hash in its `build.zig.zon`,
-/// and we'd have to fork both uucode (to apply the fix) AND ghostty (to
-/// update the hash to point at our fork) AND maintain both forks until
-/// upstream catches up. Patching the cached copy is a much smaller
-/// surface area: one file, applied idempotently on every build, easy
-/// to remove in one diff when ghostty moves past uucode 0.2.0 or
-/// upstream fixes the `b.path("")` resolution bug.
+/// So: we pre-generate `tables.zig` on a working host (any platform
+/// where the uucode build isn't broken), commit it to this crate as
+/// `resources/uucode-v0.2.0-tables.zig`, and at build time we:
 ///
-/// # Idempotency
+/// 1. Write the committed bytes to `<uucode_pkg>/tables.zig`
+/// 2. Rewrite `uucode/build.zig` so `tables_path` points at
+///    `b.path("tables.zig")` instead of the run step's output
 ///
-/// The patch checks for a sentinel string before rewriting, so
-/// re-running `cargo build` is a no-op after the first patch applies.
-/// If the zig cache is purged or the uucode package is re-fetched, the
-/// patch runs again on the next build.
+/// The `run_build_tables_exe` declaration is silenced as unused. The
+/// build graph never references the run step, so zig never tries to
+/// spawn `uucode_build_tables.exe` at all, and the cwd problem is
+/// moot.
+///
+/// # Idempotency and invalidation
+///
+/// The patch writes `tables.zig` to the uucode package dir and
+/// rewrites `build.zig`. A versioned sentinel (`@bypass v3`) short-
+/// circuits the second invocation. If ghostty's pin changes and the
+/// committed `tables.zig` is regenerated, bump the sentinel version
+/// so existing patched copies get re-patched.
+///
+/// If the cached uucode is purged (`rm -rf ~/.cache/zig/p/uucode-*`),
+/// zig re-fetches fresh files and the patch re-applies on the next
+/// build.
 fn patch_uucode_cache() {
     let uucode_dir = match zig_global_cache_dir() {
         Some(cache) => cache.join("p").join(UUCODE_CACHE_DIRNAME),
@@ -225,10 +252,6 @@ fn patch_uucode_cache() {
         );
         let mut fetch = Command::new("zig");
         fetch.arg("fetch").arg(UUCODE_URL);
-        // Fetch failures are non-fatal here — the subsequent `zig build`
-        // will trigger the fetch again and fail loudly if something is
-        // genuinely wrong. We just want to give ourselves a chance to
-        // patch before the main build runs.
         let _ = fetch.status();
     }
 
@@ -241,6 +264,50 @@ fn patch_uucode_cache() {
         return;
     }
 
+    // Versioned sentinel — bump the version suffix if the patch logic
+    // changes in a way that requires re-applying on top of older
+    // patched files.
+    const PATCH_SENTINEL: &str =
+        "// patched by libghostty-vt-sys build.rs @bypass v3";
+
+    // Step 1: write the committed tables.zig to the uucode package dir
+    // so that `b.path("tables.zig")` (from the patched build.zig) can
+    // find it. This also acts as an idempotency signal: if the file
+    // already exists and matches, we can short-circuit.
+    let tables_path = uucode_dir.join("tables.zig");
+    let mut need_write_tables = true;
+    if let Ok(existing) = std::fs::read(&tables_path) {
+        if existing == UUCODE_TABLES_ZIG {
+            need_write_tables = false;
+        }
+    }
+    if need_write_tables {
+        // Clear read-only if zig marked it so.
+        if let Ok(metadata) = std::fs::metadata(&tables_path) {
+            let mut perms = metadata.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&tables_path, perms);
+            }
+        }
+        if let Err(e) = std::fs::write(&tables_path, UUCODE_TABLES_ZIG) {
+            panic!(
+                "patch_uucode_cache: failed to write {}: {e}\n\
+                 This is fatal because the unpatched uucode will fail to \
+                 build on ARM64 Windows.",
+                tables_path.display()
+            );
+        }
+        eprintln!(
+            "patch_uucode_cache: wrote committed tables.zig to {}",
+            tables_path.display()
+        );
+    }
+
+    // Step 2: patch build.zig so tables_path points at our committed
+    // file instead of the uucode_build_tables run step's output. Read
+    // the file first so we can detect whether it already has the
+    // current-version sentinel.
     let content = match std::fs::read_to_string(&build_zig) {
         Ok(s) => s,
         Err(e) => {
@@ -252,42 +319,93 @@ fn patch_uucode_cache() {
         }
     };
 
-    // Sentinel comment we inject alongside the patch — if present, the
-    // file has already been patched and we can short-circuit.
-    const PATCH_SENTINEL: &str = "// patched by libghostty-vt-sys build.rs";
-
     if content.contains(PATCH_SENTINEL) {
         return;
     }
 
-    // The exact string we replace. If this substring doesn't match —
-    // because upstream uucode changed the line, or we got the wrong
-    // cached version — we bail out without modifying anything and let
-    // the zig build either succeed (on hosts where `b.path("")` works)
-    // or fail loudly (on hosts where it doesn't).
-    const OLD: &str = "run_build_tables_exe.setCwd(b.path(\"\"));";
-    const NEW: &str = "run_build_tables_exe.setCwd(.{ .cwd_relative = b.build_root.path.? }); // patched by libghostty-vt-sys build.rs";
+    // The three relevant lines we rewrite. The original shape:
+    //
+    //   const run_build_tables_exe = b.addRunArtifact(build_tables_exe);
+    //   run_build_tables_exe.setCwd(b.path(""));
+    //   const tables_path = run_build_tables_exe.addOutputFileArg("tables.zig");
+    //
+    // After: the run step is declared but explicitly marked unused
+    // (via `_ = run_build_tables_exe;`), and `tables_path` is set to
+    // the committed file via `b.path("tables.zig")`. The setCwd line
+    // is removed because it operates on the unused run step.
+    //
+    // We tolerate an older v1 patch that rewrote the setCwd line to
+    // `.cwd_relative`; that older form is also matched here.
 
-    if !content.contains(OLD) {
+    const OLD_V1_PATCHED: &str =
+        "    const run_build_tables_exe = b.addRunArtifact(build_tables_exe);\n    \
+         run_build_tables_exe.setCwd(.{ .cwd_relative = b.build_root.path.? }); // patched by libghostty-vt-sys build.rs\n    \
+         const tables_path = run_build_tables_exe.addOutputFileArg(\"tables.zig\");";
+    const OLD_ORIGINAL: &str =
+        "    const run_build_tables_exe = b.addRunArtifact(build_tables_exe);\n    \
+         run_build_tables_exe.setCwd(b.path(\"\"));\n    \
+         const tables_path = run_build_tables_exe.addOutputFileArg(\"tables.zig\");";
+    const NEW: &str =
+        "    const run_build_tables_exe = b.addRunArtifact(build_tables_exe);\n    \
+         _ = run_build_tables_exe; // patched by libghostty-vt-sys build.rs @bypass v3\n    \
+         const tables_path = b.path(\"tables.zig\");";
+
+    let patched = if content.contains(OLD_ORIGINAL) {
+        content.replace(OLD_ORIGINAL, NEW)
+    } else if content.contains(OLD_V1_PATCHED) {
+        content.replace(OLD_V1_PATCHED, NEW)
+    } else {
         eprintln!(
-            "patch_uucode_cache: expected string not found in {} — \
-             skipping patch. Uucode may have been updated upstream; \
-             re-verify the fix before bumping.",
+            "patch_uucode_cache: neither original nor v1-patched \
+             setCwd/addOutputFileArg block found in {} — uucode may \
+             have been updated upstream; re-verify the fix before \
+             bumping.",
             build_zig.display()
         );
         return;
+    };
+
+    // Clear read-only attribute before writing, same as above.
+    if let Ok(metadata) = std::fs::metadata(&build_zig) {
+        let mut perms = metadata.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&build_zig, perms);
+        }
     }
 
-    let patched = content.replace(OLD, NEW);
-
-    match std::fs::write(&build_zig, patched) {
-        Ok(()) => eprintln!("patch_uucode_cache: patched {}", build_zig.display()),
-        Err(e) => eprintln!(
-            "patch_uucode_cache: failed to write {}: {e}",
+    match std::fs::write(&build_zig, &patched) {
+        Ok(()) => eprintln!(
+            "patch_uucode_cache: patched {} to bypass uucode_build_tables",
             build_zig.display()
         ),
+        Err(e) => {
+            panic!(
+                "patch_uucode_cache: failed to write {}: {e}\n\
+                 This is fatal because the unpatched uucode will fail to \
+                 build on ARM64 Windows.",
+                build_zig.display()
+            );
+        }
     }
 }
+
+/// OLD PATCH APPROACH — previously tried, kept here as a historical
+/// comment. The @embedFile patch-up of runtime file opens ran into
+/// zig's module sandbox which rejects `@embedFile` paths outside the
+/// current module's source tree. Left this comment here so future-us
+/// doesn't re-try the same approach without remembering why it
+/// failed.
+///
+/// The previous iteration before that rewrote
+/// `run_build_tables_exe.setCwd(b.path(""))` to
+/// `setCwd(.{ .cwd_relative = b.build_root.path.? })`, which also
+/// didn't work: even with the rewritten cwd, zig's Run step ended up
+/// spawning the child with the wrong cwd anyway, so parseUnicodeData
+/// still panicked with FileNotFound.
+///
+/// The current approach (above, `@bypass v3`) sidesteps the Run step
+/// entirely by substituting a pre-generated tables.zig.
 
 /// Determine zig's global cache directory, using the same lookup order
 /// zig itself uses at runtime: `ZIG_GLOBAL_CACHE_DIR` env var, then the
