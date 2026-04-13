@@ -71,6 +71,18 @@ fn main() {
         build.arg(format!("-Dtarget={zig_target}"));
     }
 
+    // Force baseline CPU when building for distribution. Without this,
+    // zig auto-detects the build machine's CPU features (e.g., AVX-512
+    // on GitHub Actions runners) and emits instructions that crash with
+    // STATUS_ILLEGAL_INSTRUCTION (0xc000001d) on machines that lack
+    // those features — even recent hardware like Intel Core Ultra 9.
+    //
+    // Set LIBGHOSTTY_CPU=native to optimize for the local CPU instead
+    // (useful for development builds where the build and run machine
+    // are the same).
+    let cpu = env::var("LIBGHOSTTY_CPU").unwrap_or_else(|_| "baseline".to_string());
+    build.arg(format!("-Dcpu={cpu}"));
+
     run(build, "zig build");
 
     let include_dir = install_prefix.join("include");
